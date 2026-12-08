@@ -17,7 +17,7 @@ Two rules shape this module:
   authoritative list, so an add-on that later gains another backend shows up
   in the integration's settings with no release here.
 
-Discovery goes through the Supervisor API rather than a fixed hostname,
+Discovery goes through Home Assistant's Supervisor client rather than a fixed hostname,
 because Supervisor derives an add-on's hostname from its slug and prefixes
 that slug per install source (``local_cfmp`` versus ``a1b2c3d4_cfmp``). The
 same lookup also yields the add-on's own options, so the API token is picked
@@ -27,13 +27,13 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import os
 from dataclasses import dataclass
 from datetime import datetime
 
 import aiohttp
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.aiohttp_client import async_get_clientsession
+from homeassistant.helpers.hassio import is_hassio
 
 from .const import (
     ADDON_HEALTH_TIMEOUT,
@@ -43,7 +43,6 @@ from .const import (
     ADDON_SLUG,
     ADDON_TRAIN_TIMEOUT,
     MODEL_PROFILE,
-    SUPERVISOR_URL,
 )
 
 _LOGGER = logging.getLogger(__name__)
@@ -81,36 +80,6 @@ class AddonInfo:
 # --------------------------------------------------------------------------- #
 #  Discovery via the Supervisor API                                            #
 # --------------------------------------------------------------------------- #
-async def _supervisor_get(hass: HomeAssistant, path: str):
-    """GET a Supervisor API path and return its ``data`` payload, or None.
-
-    Returns None for every failure mode — not running under Supervisor, no
-    token, network error, non-ok response — because the only question this
-    module ever asks is "is the add-on usable?", and anything short of a clean
-    answer means "no".
-    """
-    token = os.environ.get("SUPERVISOR_TOKEN")
-    if not token:
-        return None  # not a Supervisor installation (Core/Container)
-    session = async_get_clientsession(hass)
-    try:
-        async with session.get(
-            f"{SUPERVISOR_URL}{path}",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=aiohttp.ClientTimeout(total=ADDON_MODELS_TIMEOUT),
-        ) as resp:
-            if resp.status != 200:
-                _LOGGER.debug("Supervisor %s returned HTTP %s", path, resp.status)
-                return None
-            body = await resp.json(content_type=None)
-    except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as err:
-        _LOGGER.debug("Supervisor %s failed: %s", path, err)
-        return None
-    if not isinstance(body, dict) or body.get("result") != "ok":
-        return None
-    return body.get("data")
-
-
 def _matches_slug(slug: str) -> bool:
     """Whether a Supervisor add-on slug is our add-on.
 
@@ -125,34 +94,46 @@ def _matches_slug(slug: str) -> bool:
 async def async_find_addon(hass: HomeAssistant) -> AddonInfo | None:
     """Locate the installed model provider add-on, or None if there is none.
 
+    Uses Home Assistant's own Supervisor client (``hassio`` integration), which
+    talks to Supervisor over its Unix socket. Reading ``SUPERVISOR_TOKEN`` and
+    calling ``http://supervisor`` directly is deprecated and stops working in
+    Home Assistant 2027.6.
+
     Only *installed* add-ons are listed by Supervisor, so a hit here means the
     user has the add-on; ``AddonInfo.running`` says whether it is also started.
     """
-    data = await _supervisor_get(hass, "/addons")
-    if not data:
-        return None
-    installed = [a for a in data.get("addons", []) if _matches_slug(a.get("slug", ""))]
-    if not installed:
-        return None
+    if not is_hassio(hass):
+        return None  # not a Supervisor installation (Core/Container)
 
-    slug = installed[0]["slug"]
-    info = await _supervisor_get(hass, f"/addons/{slug}/info")
-    if not info:
+    # Imported lazily: the hassio component only exists under Supervisor.
+    from aiohasupervisor import SupervisorError
+    from homeassistant.components.hassio import get_supervisor_client
+
+    try:
+        client = get_supervisor_client(hass)
+        addons = await client.addons.list()
+        slug = next((a.slug for a in addons if _matches_slug(a.slug)), None)
+        if slug is None:
+            return None
+        info = await client.addons.addon_info(slug)
+    except (SupervisorError, KeyError) as err:
+        # KeyError: hassio integration not set up yet.
+        _LOGGER.debug("Supervisor add-on lookup failed: %s", err)
         return None
 
     # Prefer the Supervisor-assigned hostname (resolvable on the internal
     # network); fall back to the container IP if it is missing.
-    host = info.get("hostname") or info.get("ip_address")
+    host = info.hostname or (str(info.ip_address) if info.ip_address else None)
     if not host:
         return None
 
-    options = info.get("options") or {}
+    options = info.options or {}
     token = (options.get("api_token") or "").strip() or None
     return AddonInfo(
         slug=slug,
-        name=info.get("name") or slug,
-        version=info.get("version"),
-        state=info.get("state") or "unknown",
+        name=info.name or slug,
+        version=info.version,
+        state=str(getattr(info.state, "value", info.state) or "unknown"),
         url=f"http://{host}:{ADDON_PORT}",
         token=token,
     )
